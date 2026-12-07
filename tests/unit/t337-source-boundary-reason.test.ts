@@ -13,7 +13,8 @@ import {
 } from "../harness/test-budget.ts";
 import { afterEach, describe, expect, test, setDefaultTimeout } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { aidlcInvocation } from "../../core/tools/aidlc-runtime-paths.ts";
 import {
@@ -90,6 +91,32 @@ describe("t337 the source boundary names why it cannot bind", () => {
       path: "linked/src",
     });
     expect(workspaceSourceFailureSuffix()).toBe(` (reason: dangling-symlink; ${aidlcInvocation()} doctor names the path)`);
+  });
+
+  // An fvm SDK cache: `.fvm/flutter_sdk` links to a tree outside the project,
+  // with more source files than the symlinked-tree budget allows.
+  function fvmProject(gitignore: string): string {
+    const project = sourceProject();
+    spawnSync("git", ["init", "-q"], { cwd: project });
+    writeFileSync(join(project, ".gitignore"), gitignore);
+    const sdk = mkdtempSync(join(tmpdir(), "aidlc-t337-sdk-"));
+    created.push(sdk);
+    for (let i = 0; i < 10_001; i += 1) writeFileSync(join(sdk, `f${i}.dart`), "x");
+    mkdirSync(join(project, ".fvm"));
+    symlinkSync(sdk, join(project, ".fvm", "flutter_sdk"));
+    return project;
+  }
+
+  test("a git-ignored symlink to an oversized external tree is not counted", () => {
+    const project = fvmProject(".fvm/\n");
+    expect(workspaceSourceState(project)).not.toBeNull();
+    expect(lastWorkspaceSourceFailure()).toBeNull();
+  });
+
+  test("the same symlink without a git ignore still hits the source-only budget", () => {
+    const project = fvmProject("");
+    expect(workspaceSourceState(project)).toBeNull();
+    expect(lastWorkspaceSourceFailure()).toMatchObject({ code: "source-only-budget" });
   });
 
   // The path is the workspace's own name, so the refusals leave it out and

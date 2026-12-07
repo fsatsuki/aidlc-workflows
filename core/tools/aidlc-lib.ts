@@ -23745,6 +23745,14 @@ export function isSourceFileName(name: string): boolean {
   return SOURCE_FILE_EXTENSION.test(name) || SOURCE_FILE_BASENAME.test(name);
 }
 
+// True when git reports the path ignored (tracked paths never are). Any git
+// failure (no repository, git missing, path outside the work tree) reads as not
+// ignored, so the link is walked as before.
+function symlinkIsGitIgnored(cwd: string, path: string): boolean {
+  const result = spawnSync("git", ["check-ignore", "-q", "--", path], { cwd, stdio: "ignore" });
+  return result.status === 0;
+}
+
 function filesystemSourceIdentity(
   root: string,
   carriesWorkspaceShell: boolean,
@@ -24507,6 +24515,11 @@ function filesystemSourceIdentity(
               return false;
             }
           } else if (targetStat.isDirectory()) {
+            // A git-ignored link to a tree outside the project (an fvm SDK
+            // cache, say) is no source of the project: `git add` leaves it out,
+            // so the walk does not count its files either. The link itself is
+            // already recorded above. A tracked or unignored link is walked.
+            if (!internal && symlinkIsGitIgnored(rootReal, child)) continue;
             const targetSnapshotRel = internal
               ? targetRelNative.split(sep).join("/")
               : childSnapshotRel;
