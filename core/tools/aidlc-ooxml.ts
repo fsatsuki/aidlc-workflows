@@ -1,6 +1,7 @@
 // aidlc-ooxml.ts - the text of a Word (.docx) or Excel (.xlsx) file for the
 // knowledge index, read with Bun's built-ins only. Both are zip archives of
-// XML. Bytes in, text out, no I/O.
+// XML. Bytes in, text out; the only I/O is `readOfficeMain`, the reader as its
+// own process (see there).
 //
 // Every size, offset and count the file states is the author's to choose, so
 // each is checked against the buffer before it is used, and the reader fails
@@ -8,6 +9,7 @@
 // listing used, for detection and for reading: its sizes are real even in a
 // streamed zip (bit 3, as Java, Apache POI and Go write them), where a local
 // header carries zeros.
+import { readFileSync } from "node:fs";
 import { inflateRawSync } from "node:zlib";
 
 export const OOXML_ENTRIES_MAX = 4096;
@@ -288,3 +290,24 @@ export function officeText(buf: Buffer, kind: "word" | "excel"): string {
   });
   return xlsxText(new Map([...head, ...rest]));
 }
+
+/** The reader as its own process, so the caller can bound it with a timeout: the file's bytes on stdin, its text on
+ *  stdout, cut to `--char-cap` characters when that is given. `--kind word|excel` names how to read it. A file it
+ *  cannot open exits 2 with the reason on stderr, in the person's terms; any other failure exits 3. */
+export function readOfficeMain(argv: string[]): number {
+  const kind = argv[argv.indexOf("--kind") + 1];
+  const at = argv.indexOf("--char-cap");
+  const cap = at >= 0 ? Number(argv[at + 1]) : Number.POSITIVE_INFINITY;
+  if ((kind !== "word" && kind !== "excel") || !(cap > 0)) return 3;
+  let text: string;
+  try {
+    text = officeText(readFileSync(0), kind);
+  } catch (e) {
+    process.stderr.write(`${e instanceof OoxmlError ? e.message : "it is damaged"}\n`);
+    return e instanceof OoxmlError ? 2 : 3;
+  }
+  process.stdout.write(Number.isFinite(cap) ? text.slice(0, cap) : text);
+  return 0;
+}
+
+if (import.meta.main) process.exitCode = readOfficeMain(process.argv.slice(2));

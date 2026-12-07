@@ -15,6 +15,7 @@
 // data descriptor (bit 3), as Java, Apache POI and Go write zips.
 
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { deflateRawSync } from "node:zlib";
@@ -23,6 +24,8 @@ import { cleanupTestProject, createTestProject, DEFAULT_SPACE, FIXTURES_DIR, res
 import {
   detectMimeType,
   documentsDir,
+  EXTRACT_OUTPUT_CHAR_CAP,
+  extractDocument,
   onboard,
   readIndex,
   showDocument,
@@ -221,5 +224,50 @@ describe("t-knowledge-office-readers: the knowledge index reads Word and Excel f
     expect(t).toContain("## Mapping & rules");
     expect(t).toContain("| Field | Rule |");
     expect(t).toContain("| TRUE |  | 42 |");
+  });
+
+  // The readers cost time in proportion to the file's own unclosed tags squared (issue #4298), so they run in a
+  // child under the extraction timeout, as the built-in PDF reader does. A tiny timeout stands in for the real one.
+  test("a slow Office file is recorded extraction_failed with the timeout reason, and the next file is read", () => {
+    const proj = project();
+    // A few KB of zip: 64,000 unclosed <Relationship tags keep the in-process reader busy for about a minute.
+    put(proj, "slow.xlsx", zipOf([
+      ["[Content_Types].xml", "<Types/>"],
+      ["xl/workbook.xml", '<workbook><sheets><sheet name="S" r:id="rId1"/></sheets></workbook>'],
+      ["xl/_rels/workbook.xml.rels", "<Relationship".repeat(64_000), true],
+    ]));
+    put(proj, "spec.docx", fixture("spec.docx"));
+    const abs = (name: string) => join(documentsDir(proj, DEFAULT_SPACE), name);
+    const slow = extractDocument(abs("slow.xlsx"), XLSX_MIME, 0, "rev", 300);
+    expect(slow.record.state).toBe("extraction_failed");
+    expect(slow.record.reason).toBe("extraction exceeded the 300ms timeout");
+    expect(slow.text).toBeUndefined();
+    const next = extractDocument(abs("spec.docx"), WORD_DOCX_MIME, 0, "rev");
+    expect(next.record.state).toBe("extracted");
+    expect(next.text).toBe(officeText(fixture("spec.docx"), "word"));
+  });
+
+  test("a Word text past the output cap is cut and marked truncated, as it was in process", () => {
+    const proj = project();
+    const doc = zipOf([
+      ["[Content_Types].xml", "<Types/>"],
+      ["word/document.xml", `<w:document><w:body><w:p><w:r><w:t>${"a".repeat(EXTRACT_OUTPUT_CHAR_CAP + 500)}</w:t></w:r></w:p></w:body></w:document>`, true],
+    ]);
+    put(proj, "long.docx", doc);
+    const r = extractDocument(join(documentsDir(proj, DEFAULT_SPACE), "long.docx"), WORD_DOCX_MIME, 0, "rev");
+    expect(r.record).toMatchObject({ state: "extracted", chars: EXTRACT_OUTPUT_CHAR_CAP, truncated: true });
+    expect(r.text?.length).toBe(EXTRACT_OUTPUT_CHAR_CAP);
+  });
+
+  test("the reader's own process answers a file it cannot open with exit 2 and the reason on stderr", () => {
+    const reader = join(import.meta.dir, "../../core/tools/aidlc-ooxml.ts");
+    const run = (input: Buffer) =>
+      spawnSync(process.execPath, [reader, "--kind", "word", "--char-cap", "100"], { input, encoding: "utf-8" });
+    const bad = run(Buffer.from("not a zip"));
+    expect(bad.status).toBe(2);
+    expect(bad.stderr.trim()).toBe("it is not a zip archive");
+    const good = run(fixture("spec.docx"));
+    expect(good.status).toBe(0);
+    expect(good.stdout).toBe(officeText(fixture("spec.docx"), "word").slice(0, 100));
   });
 });
