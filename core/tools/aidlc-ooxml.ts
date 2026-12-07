@@ -152,9 +152,96 @@ function attr(attrs: string, name: string): string | undefined {
   return m ? decode(m[1]) : undefined;
 }
 
-// mc:AlternateContent carries the same content twice (Choice, then Fallback): only the Choice is read.
-function dropFallbacks(xml: string): string {
-  return xml.replace(/<(?:[\w.-]+:)?Fallback\b[\s\S]*?<\/(?:[\w.-]+:)?Fallback>/g, "");
+// The element readers below walk the text forward once. A start tag that has no
+// ">" or no closing tag after it has none for any later tag either, so the scan
+// stops or skips there instead of searching to the end again for every tag (a
+// regex does, which makes a part of unclosed tags take time with the square of
+// its length).
+
+/** `xml` without each `<name ...> ... </name>` (any prefix), up to the first closing tag. */
+function dropElements(xml: string, name: string): string {
+  const open = new RegExp(`<(?:[\\w.-]+:)?${name}\\b`, "g");
+  const close = new RegExp(`</(?:[\\w.-]+:)?${name}>`, "g");
+  let out = "";
+  let at = 0;
+  for (let m = open.exec(xml); m !== null; m = open.exec(xml)) {
+    close.lastIndex = open.lastIndex;
+    if (close.exec(xml) === null) break;
+    out += xml.slice(at, m.index);
+    at = open.lastIndex = close.lastIndex;
+  }
+  return out + xml.slice(at);
+}
+
+/**
+ * The elements called `name` (any prefix), in order. `attrs` is the start tag's text after the name,
+ * without a closing "/". `body` runs to the first closing tag: "pair" elements must have one, "either"
+ * elements may end their start tag with "/>" instead, and "tag" elements have no body.
+ * `boundary` is what must follow the name: a word boundary unless the caller says otherwise.
+ */
+function* elements(
+  xml: string,
+  name: string,
+  shape: "tag" | "pair" | "either",
+  boundary = "\\b",
+): Generator<{ attrs: string; body: string }> {
+  const open = new RegExp(`<(?:[\\w.-]+:)?${name}${boundary}`, "g");
+  const close = new RegExp(`</(?:[\\w.-]+:)?${name}>`, "g");
+  let gt = 0;
+  let noClose = false;
+  for (let m = open.exec(xml); m !== null; m = open.exec(xml)) {
+    const from = open.lastIndex;
+    if (gt !== -1 && gt < from) gt = xml.indexOf(">", from);
+    if (gt === -1) return;
+    const selfClosing = shape !== "pair" && gt > from && xml.charCodeAt(gt - 1) === 47;
+    const attrs = xml.slice(from, selfClosing ? gt - 1 : gt);
+    if (shape === "tag" || selfClosing) {
+      open.lastIndex = gt + 1;
+      yield { attrs, body: "" };
+      continue;
+    }
+    if (noClose) {
+      if (shape === "pair") return;
+      continue;
+    }
+    close.lastIndex = gt + 1;
+    const c = close.exec(xml);
+    if (c === null) {
+      noClose = true;
+      if (shape === "pair") return;
+      continue;
+    }
+    open.lastIndex = close.lastIndex;
+    yield { attrs, body: xml.slice(gt + 1, c.index) };
+  }
+}
+
+// Each token of a Word part: a tag, or the text between tags. A "<" that starts no tag, or has no ">"
+// after it, is skipped and the text after it read as text.
+function* docxTokens(xml: string): Generator<{ closing: string; name: string; selfClosing: string; text?: string }> {
+  const tag = /<(\/?)(?:[\w.-]+:)?([\w.-]+)\b/y;
+  let gt = 0;
+  for (let i = 0; i < xml.length;) {
+    if (xml.charCodeAt(i) !== 60) {
+      const lt = xml.indexOf("<", i);
+      const end = lt === -1 ? xml.length : lt;
+      yield { closing: "", name: "", selfClosing: "", text: xml.slice(i, end) };
+      i = end;
+      continue;
+    }
+    tag.lastIndex = i;
+    const m = tag.exec(xml);
+    if (m !== null) {
+      const from = tag.lastIndex;
+      if (gt !== -1 && gt < from) gt = xml.indexOf(">", from);
+      if (gt !== -1) {
+        yield { closing: m[1], name: m[2], selfClosing: gt > from && xml.charCodeAt(gt - 1) === 47 ? "/" : "" };
+        i = gt + 1;
+        continue;
+      }
+    }
+    i++;
+  }
 }
 
 function cell(text: string): string {
@@ -180,8 +267,7 @@ export function docxText(parts: Map<string, string>): string {
   let rows: string[][] = [];
   let row: string[] = [];
   let cellParas: string[] = [];
-  for (const m of dropFallbacks(xml).matchAll(/<(\/?)(?:[\w.-]+:)?([\w.-]+)\b[^>]*?(\/?)>|([^<]+)/g)) {
-    const [, closing, name, selfClosing, text] = m;
+  for (const { closing, name, selfClosing, text } of docxTokens(dropElements(xml, "Fallback"))) {
     if (text !== undefined) {
       if (inText) para += decode(text);
       continue;
@@ -222,9 +308,7 @@ function columnIndex(ref: string): number | null {
 }
 
 function runsText(xml: string): string {
-  return [...xml.replace(/<(?:[\w.-]+:)?rPh\b[\s\S]*?<\/(?:[\w.-]+:)?rPh>/g, "")
-    .matchAll(/<(?:[\w.-]+:)?t(?:\s[^>]*)?>([\s\S]*?)<\/(?:[\w.-]+:)?t>/g)]
-    .map((t) => decode(t[1])).join("");
+  return [...elements(dropElements(xml, "rPh"), "t", "pair", "(?=[\\s>])")].map((t) => decode(t.body)).join("");
 }
 
 /** An Excel workbook's text: each sheet, in workbook order, as a "## <name>" section and a Markdown table. */
@@ -232,30 +316,30 @@ export function xlsxText(parts: Map<string, string>): string {
   const workbook = parts.get("xl/workbook.xml");
   if (workbook === undefined) throw new OoxmlError("it has no workbook part");
   const rels = new Map<string, string>();
-  for (const m of (parts.get("xl/_rels/workbook.xml.rels") ?? "").matchAll(/<(?:[\w.-]+:)?Relationship\b([^>]*)>/g)) {
-    const id = attr(m[1], "Id");
-    const target = attr(m[1], "Target");
+  for (const { attrs } of elements(parts.get("xl/_rels/workbook.xml.rels") ?? "", "Relationship", "tag")) {
+    const id = attr(attrs, "Id");
+    const target = attr(attrs, "Target");
     if (id !== undefined && target !== undefined) {
       rels.set(id, target.startsWith("/") ? target.slice(1) : `xl/${target.replace(/^\.\//, "")}`);
     }
   }
-  const shared = [...(parts.get("xl/sharedStrings.xml") ?? "").matchAll(/<(?:[\w.-]+:)?si\b[^>]*>([\s\S]*?)<\/(?:[\w.-]+:)?si>/g)]
-    .map((si) => runsText(si[1]));
+  const shared = [...elements(parts.get("xl/sharedStrings.xml") ?? "", "si", "pair")]
+    .map((si) => runsText(si.body));
   const out: string[] = [];
-  for (const m of workbook.matchAll(/<(?:[\w.-]+:)?sheet\b([^>]*?)\/?>/g)) {
-    const name = attr(m[1], "name") ?? "Sheet";
-    const path = rels.get(attr(m[1], "id") ?? "");
+  for (const { attrs } of elements(workbook, "sheet", "tag")) {
+    const name = attr(attrs, "name") ?? "Sheet";
+    const path = rels.get(attr(attrs, "id") ?? "");
     const xml = path === undefined ? undefined : parts.get(path);
     if (xml === undefined) continue;
     const rows: string[][] = [];
-    for (const r of xml.matchAll(/<(?:[\w.-]+:)?row\b[^>]*?(?:\/>|>([\s\S]*?)<\/(?:[\w.-]+:)?row>)/g)) {
+    for (const r of elements(xml, "row", "either")) {
       const cells: string[] = [];
       let next = 0;
-      for (const c of (r[1] ?? "").matchAll(/<(?:[\w.-]+:)?c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:[\w.-]+:)?c>)/g)) {
-        const at = columnIndex(attr(c[1], "r") ?? "") ?? next;
-        const body = c[2] ?? "";
-        const type = attr(c[1], "t");
-        const v = /<(?:[\w.-]+:)?v>([\s\S]*?)<\/(?:[\w.-]+:)?v>/.exec(body)?.[1];
+      for (const c of elements(r.body, "c", "either")) {
+        const at = columnIndex(attr(c.attrs, "r") ?? "") ?? next;
+        const body = c.body;
+        const type = attr(c.attrs, "t");
+        const v = elements(body, "v", "pair", "(?=>)").next().value?.body;
         const value = type === "s" && v !== undefined
           ? (shared[Number(v)] ?? "")
           : type === "inlineStr"

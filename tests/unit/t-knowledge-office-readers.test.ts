@@ -226,21 +226,16 @@ describe("t-knowledge-office-readers: the knowledge index reads Word and Excel f
     expect(t).toContain("| TRUE |  | 42 |");
   });
 
-  // The readers cost time in proportion to the file's own unclosed tags squared (issue #4298), so they run in a
-  // child under the extraction timeout, as the built-in PDF reader does. A tiny timeout stands in for the real one.
+  // A reader that runs long (issue #4298 was one that did) is cut at the extraction timeout, as the built-in PDF
+  // reader is. A 1ms timeout stands in for the real one: starting the child takes longer than that.
   test("a slow Office file is recorded extraction_failed with the timeout reason, and the next file is read", () => {
     const proj = project();
-    // A few KB of zip: 64,000 unclosed <Relationship tags keep the in-process reader busy for about a minute.
-    put(proj, "slow.xlsx", zipOf([
-      ["[Content_Types].xml", "<Types/>"],
-      ["xl/workbook.xml", '<workbook><sheets><sheet name="S" r:id="rId1"/></sheets></workbook>'],
-      ["xl/_rels/workbook.xml.rels", "<Relationship".repeat(64_000), true],
-    ]));
+    put(proj, "slow.xlsx", fixture("mapping.xlsx"));
     put(proj, "spec.docx", fixture("spec.docx"));
     const abs = (name: string) => join(documentsDir(proj, DEFAULT_SPACE), name);
-    const slow = extractDocument(abs("slow.xlsx"), XLSX_MIME, 0, "rev", 300);
+    const slow = extractDocument(abs("slow.xlsx"), XLSX_MIME, 0, "rev", 1);
     expect(slow.record.state).toBe("extraction_failed");
-    expect(slow.record.reason).toBe("extraction exceeded the 300ms timeout");
+    expect(slow.record.reason).toBe("extraction exceeded the 1ms timeout");
     expect(slow.text).toBeUndefined();
     const next = extractDocument(abs("spec.docx"), WORD_DOCX_MIME, 0, "rev");
     expect(next.record.state).toBe("extracted");
